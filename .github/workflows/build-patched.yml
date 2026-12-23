@@ -29,7 +29,7 @@ env:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - name: Resolve upstream version
         id: ver
@@ -54,6 +54,7 @@ jobs:
           $skip = if ($exists -and -not $force) { 'true' } else { 'false' }
           "skip=$skip" >> $env:GITHUB_OUTPUT
           Write-Host "tag=$tag exists=$exists skip=$skip"
+          exit 0
 
       - name: Download upstream source
         if: steps.ver.outputs.skip != 'true'
