@@ -1,0 +1,128 @@
+name: pulse-drive-colors
+
+# 给上游 Pulse 打「盘符配色」补丁并产出可部署的 exe。
+# 只需这一个文件：放到 fork 仓库的 .github/workflows/build-patched.yml（补丁逻辑已内联，不再需要额外脚本）。
+# 结果：Releases 里出现 patched-vX.Y.Z（资产 pulse-X.Y.Z-patched.exe），以及 Actions Artifacts。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Upstream tag, e.g. v1.0.65 (empty = latest release)'
+        required: false
+        default: ''
+      force:
+        description: 'Rebuild even if patched release already exists'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pulse-drive-colors
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: jimmgreen/pulse
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Resolve upstream version
+        id: ver
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = [string]"${{ inputs.version }}"
+          if (-not $tag) {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:UPSTREAM_REPO/releases/latest" -Headers @{ 'User-Agent' = 'pulse-patch-kit' }
+            $tag = $rel.tag_name
+          }
+          if ($tag -notmatch '^v') { $tag = "v$tag" }
+          $num = $tag.TrimStart('v')
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "num=$num" >> $env:GITHUB_OUTPUT
+          $force = ('${{ inputs.force }}' -eq 'true')
+          $exists = $false
+          gh release view "patched-$tag" --repo $env:GITHUB_REPOSITORY 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+          $skip = if ($exists -and -not $force) { 'true' } else { 'false' }
+          "skip=$skip" >> $env:GITHUB_OUTPUT
+          Write-Host "tag=$tag exists=$exists skip=$skip"
+
+      - name: Download upstream source
+        if: steps.ver.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $url = "https://codeload.github.com/$env:UPSTREAM_REPO/tar.gz/refs/tags/$tag"
+          Invoke-WebRequest -Uri $url -OutFile pulse.tar.gz -UseBasicParsing
+          New-Item -ItemType Directory -Path src -Force | Out-Null
+          tar -xzf pulse.tar.gz -C src --strip-components=1
+          if (-not (Test-Path src/CMakeLists.txt)) { throw 'source extraction failed' }
+          Write-Host ("downloaded {0}: version={1}" -f $tag, (Get-Content src/version.txt))
+
+      - name: Apply drive-colour patch
+        if: steps.ver.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $f = 'src/src/ui/fluent_components.cpp'
+          $text = Get-Content -Raw -Encoding UTF8 $f
+          $new = "    const D2D1_COLOR_F bar_color = spec.bar_color.a > 0.0f ? spec.bar_color`n                                  : spec.icon_color.a > 0.0f ? spec.icon_color`n                                  : theme_->accent;"
+          if ($text.Contains($new)) {
+            Write-Host 'already patched'
+          } else {
+            $old = '    const D2D1_COLOR_F bar_color = spec.bar_color.a > 0.0f ? spec.bar_color : theme_->accent;'
+            if (-not $text.Contains($old)) { throw 'patch anchor not found (upstream may have changed the code)' }
+            [IO.File]::WriteAllText($f, $text.Replace($old, $new), (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host 'patched'
+          }
+
+      - name: Build pulse.exe
+        if: steps.ver.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC build tools not found on runner' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $sdk = (Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Include' -Directory | Sort-Object Name -Descending | Select-Object -First 1).Name
+          Write-Host "VS=$vs SDK=$sdk"
+          $env:CMAKE_BUILD_PARALLEL_LEVEL = '4'
+          $cmd = 'call "' + $vcvars + '" >nul && cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_VERSION=' + $sdk + ' && cmake --build build --target pulse'
+          cmd /c $cmd
+          if ($LASTEXITCODE -ne 0) { throw "build failed (exit $LASTEXITCODE)" }
+          $exe = Get-Item build/pulse.exe
+          $ver = $exe.VersionInfo.FileVersion
+          Write-Host ("built {0} ({1} bytes) version {2}" -f $exe.FullName, $exe.Length, $ver)
+          if ($ver -notlike "${{ steps.ver.outputs.num }}*") { throw "version mismatch: built $ver, expected ${{ steps.ver.outputs.num }}" }
+
+      - name: Upload artifact
+        if: steps.ver.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pulse-${{ steps.ver.outputs.num }}-patched
+          path: build/pulse.exe
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        if: steps.ver.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $num = "${{ steps.ver.outputs.num }}"
+          $asset = "pulse-$num-patched.exe"
+          Copy-Item build/pulse.exe $asset -Force
+          $notes = "Rainbow drive-colour patch build of upstream $tag. Deploy with pulse-patch-kit: deploy-runtime.ps1 -ExePath <this exe>. Upstream source: https://github.com/$env:UPSTREAM_REPO/releases/tag/$tag"
+          gh release create "patched-$tag" $asset --repo $env:GITHUB_REPOSITORY --title "Pulse $num patched (drive colours)" --notes $notes
+          if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
